@@ -3,8 +3,8 @@
 # ============================================
 # Twinkle Megatron 服务启动脚本
 # ============================================
-# 功能：启动 Ray 集群（支持 GPU 节点）、LGTM 观测栈和 Twinkle 服务器。
-# 设置 TWINKLE_DASHSERVING_ADAPTER=1 时，同时启动 ASI Native HTTP Adapter。
+# 功能：启动 Redis、Ray 集群（支持 GPU 节点）和 Twinkle 服务器。
+# 遥测由服务器配置中的 telemetry.otlp_endpoint 发送到独立的 Collector。
 #
 # 用法：./run.sh [选项]
 #
@@ -20,7 +20,6 @@
 # 环境变量：
 #   MODELSCOPE_CACHE                         默认 /twinkle/runtime/.cache
 #   TWINKLE_WORK_DIR                         默认 /twinkle/runtime/work
-#   TWINKLE_DASHSERVING_ADAPTER              设为 1 时启动端口 9000 的 Adapter
 #   TWINKLE_RUN_EXISTING_ACTION              已有 run.sh 进程运行时的行为：exit 或 restart（默认 exit）
 #   TWINKLE_RUN_RESTART_TIMEOUT_SECONDS      --restart 等待已有实例接收请求秒数（默认 120）
 #
@@ -65,16 +64,6 @@ REDIS_LOG_FILE="/twinkle/redis.log"
 DEFAULT_SAVE_DIR="${TWINKLE_SAVE_DIR:-$TWINKLE_RUNTIME_DIR/save}"
 DEFAULT_SERVER_CONFIG_FILE="/twinkle/cookbook/client/server/megatron/server_config.yaml"
 
-# --- LGTM 版本配置（与 grafana/otel-lgtm:0.28.0 保持一致） ---
-LGTM_VERSION="${LGTM_VERSION:-0.28.0}"
-GRAFANA_VERSION="${GRAFANA_VERSION:-v13.0.1}"
-PROMETHEUS_VERSION="${PROMETHEUS_VERSION:-v3.11.3}"
-TEMPO_VERSION="${TEMPO_VERSION:-v2.10.5}"
-LOKI_VERSION="${LOKI_VERSION:-v3.7.1}"
-PYROSCOPE_VERSION="${PYROSCOPE_VERSION:-v2.0.2}"
-OPENTELEMETRY_COLLECTOR_VERSION="${OPENTELEMETRY_COLLECTOR_VERSION:-v0.151.0}"
-OBI_VERSION="${OBI_VERSION:-v0.9.0}"
-
 # --- 单实例与重启请求配置 ---
 RUN_SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 TWINKLE_RUN_OWNER="${USER:-shared}"
@@ -83,10 +72,8 @@ TWINKLE_RUN_RESTART_REQUEST_FILE="${TWINKLE_RUN_RESTART_REQUEST_FILE:-/tmp/twink
 TWINKLE_RUN_EXISTING_ACTION="${TWINKLE_RUN_EXISTING_ACTION:-exit}"
 TWINKLE_RUN_RESTART_TIMEOUT_SECONDS="${TWINKLE_RUN_RESTART_TIMEOUT_SECONDS:-120}"
 SERVER_PID=""
-ADAPTER_PID=""
 TAIL_PID=""
 RESTART_REQUESTED_BY_SIGNAL=0
-TWINKLE_DASHSERVING_ADAPTER="${TWINKLE_DASHSERVING_ADAPTER:-0}"
 
 # ============================================
 # 参数解析（支持 --key=value 或 --key value 格式）
@@ -110,12 +97,12 @@ print_usage() {
   --temp-dir DIR       Ray 临时目录
   --save-dir DIR       Twinkle 模型保存目录 (默认: $DEFAULT_SAVE_DIR)
   --server-config FILE Twinkle 服务器配置文件路径 (默认: $DEFAULT_SERVER_CONFIG_FILE)
+                       部署时在该配置中设置 telemetry.otlp_endpoint
   --help, -h           显示帮助信息
 
 环境变量:
   MODELSCOPE_CACHE                         默认: /twinkle/runtime/.cache
   TWINKLE_WORK_DIR                         默认: /twinkle/runtime/work
-  TWINKLE_DASHSERVING_ADAPTER              设为 1 时启动端口 9000 的 Adapter
   TWINKLE_RUN_EXISTING_ACTION              已有 run.sh 进程运行时的行为：exit 或 restart (默认: exit)
   TWINKLE_RUN_RESTART_TIMEOUT_SECONDS      --restart 等待已有实例接收请求秒数 (默认: 120)
 
@@ -193,7 +180,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 将 SAVE_DIR export 给子进程（python server 通过环境变量读取）
+# 将 SAVE_DIR export 给子进程（Twinkle 服务通过环境变量读取）
 export TWINKLE_DEFAULT_SAVE_DIR="$SAVE_DIR"
 
 # 将分号分隔的字符串转为数组
@@ -375,13 +362,6 @@ validate_runtime_config() {
     esac
 
     require_positive_int "TWINKLE_RUN_RESTART_TIMEOUT_SECONDS" "$TWINKLE_RUN_RESTART_TIMEOUT_SECONDS"
-    case "$TWINKLE_DASHSERVING_ADAPTER" in
-        0|1) ;;
-        *)
-            print_error "TWINKLE_DASHSERVING_ADAPTER 只能是 0 或 1，当前值: $TWINKLE_DASHSERVING_ADAPTER"
-            exit 1
-            ;;
-    esac
 }
 
 require_command() {
@@ -395,8 +375,8 @@ require_command() {
 validate_runtime_dependencies() {
     require_command ps
     require_command tail
-    require_command python
     require_command ray
+    require_command twinkle-server
     require_command redis-server
     require_command redis-cli
     require_command pkill
@@ -433,23 +413,6 @@ wait_for_redis_stopped() {
     return 1
 }
 
-wait_for_lgtm_ready() {
-    local lgtm_pid="$1"
-    local timeout="${2:-90}"
-
-    for ((i=1; i<=timeout; i++)); do
-        if [ -f /tmp/ready ]; then
-            return 0
-        fi
-        if ! kill -0 "$lgtm_pid" 2>/dev/null; then
-            return 1
-        fi
-        sleep 1
-    done
-
-    return 1
-}
-
 start_log_tail() {
     tail -F "$LOG_FILE" &
     TAIL_PID=$!
@@ -478,10 +441,8 @@ stop_pid() {
 
 cleanup_existing_runtime() {
     stop_pid "$TAIL_PID" "日志 tail"
-    stop_pid "$ADAPTER_PID" "DashServing Adapter"
     stop_pid "$SERVER_PID" "Twinkle Server"
     TAIL_PID=""
-    ADAPTER_PID=""
     SERVER_PID=""
 
     print_info "停止已有的 Twinkle Server..."
@@ -517,15 +478,6 @@ cleanup_existing_runtime() {
             return 1
         fi
     fi
-
-    print_info "停止已有的 LGTM 观测栈..."
-    pkill -f "/otel-lgtm/run-all.sh" 2>/dev/null || true
-    pkill prometheus 2>/dev/null || true
-    pkill grafana 2>/dev/null || true
-    pkill otelcol 2>/dev/null || true
-    pkill loki 2>/dev/null || true
-    pkill tempo 2>/dev/null || true
-    pkill pyroscope 2>/dev/null || true
 }
 
 cleanup_script_exit() {
@@ -670,36 +622,6 @@ start_ray_cluster() {
     ray status 2>/dev/null || true
 }
 
-start_lgtm() {
-    print_header "启动 LGTM 观测栈（可选）"
-
-    if [ -d "/otel-lgtm" ]; then
-        if [ -f /otel-lgtm/prometheus.yaml.orig ]; then
-            cp /otel-lgtm/prometheus.yaml.orig /otel-lgtm/prometheus.yaml
-        fi
-
-        print_info "启动 LGTM 观测栈..."
-        rm -f /tmp/ready
-        export LGTM_VERSION GRAFANA_VERSION PROMETHEUS_VERSION TEMPO_VERSION LOKI_VERSION
-        export PYROSCOPE_VERSION OPENTELEMETRY_COLLECTOR_VERSION OBI_VERSION
-        (cd /otel-lgtm && exec nohup ./run-all.sh > /twinkle/lgtm.log 2>&1) &
-        LGTM_PID=$!
-
-        if wait_for_lgtm_ready "$LGTM_PID" 120; then
-            print_success "LGTM 观测栈已启动"
-            echo "  - Grafana:   http://localhost:3000 (admin/admin)"
-            echo "  - OTLP gRPC: localhost:4317"
-            echo "  - OTLP HTTP: localhost:4318"
-            echo "  - 日志文件:  /twinkle/lgtm.log"
-        else
-            print_warning "LGTM 观测栈未在 120 秒内就绪，Twinkle 将继续启动"
-            echo "  - 日志文件: /twinkle/lgtm.log"
-        fi
-    else
-        print_warning "未检测到 LGTM 观测栈 (/otel-lgtm)，跳过"
-    fi
-}
-
 start_twinkle_server() {
     print_header "启动 Twinkle 服务器"
 
@@ -707,25 +629,11 @@ start_twinkle_server() {
     echo ""
 
     touch "$LOG_FILE"
-    nohup python -m twinkle.server launch --config "$SERVER_CONFIG_FILE" > "$LOG_FILE" 2>&1 &
+    nohup twinkle-server launch -c "$SERVER_CONFIG_FILE" > "$LOG_FILE" 2>&1 &
     SERVER_PID=$!
     print_success "Twinkle Server 已启动 (PID: $SERVER_PID)"
 
     start_log_tail
-}
-
-start_dashserving_adapter() {
-    if [ "$TWINKLE_DASHSERVING_ADAPTER" != "1" ]; then
-        return
-    fi
-
-    print_header "启动 DashServing Adapter"
-    export PORT="${PORT:-9000}"
-    export TWINKLE_INTERNAL_URL="${TWINKLE_INTERNAL_URL:-http://127.0.0.1:8000}"
-    export TWINKLE_DS_TIMEOUT_SECONDS="${TWINKLE_DS_TIMEOUT_SECONDS:-600}"
-    nohup python -m twinkle.server.dashserving >> "$LOG_FILE" 2>&1 &
-    ADAPTER_PID=$!
-    print_success "DashServing Adapter 已启动 (PID: $ADAPTER_PID, port: $PORT)"
 }
 
 wait_runtime() {
@@ -737,12 +645,6 @@ wait_runtime() {
 
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
             print_error "Twinkle Server 进程已退出 (PID: $SERVER_PID)"
-            return 1
-        fi
-
-        if [ "$TWINKLE_DASHSERVING_ADAPTER" = "1" ] \
-            && ! kill -0 "$ADAPTER_PID" 2>/dev/null; then
-            print_error "DashServing Adapter 进程已退出 (PID: $ADAPTER_PID)"
             return 1
         fi
 
@@ -762,9 +664,7 @@ run_service_once() {
     cleanup_existing_runtime
     start_redis
     start_ray_cluster
-    start_lgtm
     start_twinkle_server
-    start_dashserving_adapter
     wait_runtime
 }
 

@@ -263,11 +263,13 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
                  backend: str,
                  queue_config: TaskQueueConfig | None = None,
                  data_plane_url: str | None = None,
+                 telemetry_base_model: str | None = None,
                  **kwargs):
         self._startup_args = (model_id, nproc_per_node, device_group, device_mesh, backend,
                               queue_config, data_plane_url)
         self._startup_kwargs = kwargs
         self._startup_async_done = False
+        self._telemetry_base_model = telemetry_base_model or model_id
 
     async def _complete_startup(self) -> None:
         """The constructor's startup body (see the class docstring for why it lives here)."""
@@ -292,6 +294,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         # constructor never receives it; re-injected into ctor_kwargs so the
         # backend builder can pick the full vs LoRA wrapper class.
         self.train_mode = kwargs.pop('train_mode', 'lora')
+        self._startup_template = kwargs.pop('template', None)
         # ``model_loader`` arrives as an import spec (plain data across the Ray boundary); resolve it to
         # the loader object here, in the replica, right before construction. ``None`` (unset, or no
         # family matched) leaves the generic AutoConfig/AutoModel path untouched.
@@ -327,6 +330,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             enable_admission_gate=True,
             on_backend_timeout=self._probe_after_timeout,
             collect_width=len(actors) if actors else 1,
+            telemetry_base_model=self._telemetry_base_model,
         )
         self.model._ray_get_timeout = self.task_queue_config.effective_execution_timeout
         self._training_states = {}
@@ -358,6 +362,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
             await self._complete_startup()
 
     async def _on_request_start(self, request: Request) -> str:
+        request.state.base_model = self._telemetry_base_model
         return await self.training_request_start(request)
 
     async def shutdown(self) -> None:

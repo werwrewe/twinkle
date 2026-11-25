@@ -1,11 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
-
 import functools
+import hmac
 import time
 from typing import Any
 
 from twinkle.protocol.types.lifecycle import TERMINAL_STATUSES
+from twinkle.server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle.utils.logger import get_logger
 from .backend.base import StateBackend
 from .base import BaseManager
@@ -106,6 +107,23 @@ class FutureTransitions:
         return {**existing, 'status': 'running', 'queue_state': 'active', 'updated_at': now}
 
     @staticmethod
+    def fail_replica(existing: dict | None, *, replica_id: str, failure: dict, now: str) -> dict | None:
+        if (existing is None or existing.get('replica_id') != replica_id
+                or existing.get('status') in FutureTransitions.terminal):
+            return None
+        return {**existing, 'status': 'failed', 'result': None, 'failure': failure, 'updated_at': now}
+
+    @staticmethod
+    def report_progress(existing: dict | None, *, progress: dict) -> dict | None:
+        if existing is None or existing.get('status') != 'running':
+            return None
+        previous = existing.get('progress') or {}
+        if all(previous.get(key) == value for key, value in progress.items()):
+            return None
+        snapshot = {**progress, 'sequence': previous.get('sequence', 0) + 1}
+        return {**existing, 'progress': snapshot}
+
+    @staticmethod
     def cancel(existing: dict | None, *, failure: dict, now: str) -> dict | None:
         """Atomic transform: cancel iff the task has not started (pending/queued).
 
@@ -131,6 +149,26 @@ class FutureManager(BaseManager[FutureRecord]):
 
     # ----- Future-specific operations -----
 
+    async def create_pending(self, request_id: str, *, submission_fingerprint: str, **fields: Any) -> bool:
+        """Register a deterministically named future without overwriting another submitter's record."""
+        record = FutureRecord(status='pending', submission_fingerprint=submission_fingerprint, **fields)
+        if await self._backend.set_nx(self._make_key(request_id), record.model_dump()):
+            return True
+        if await self.get_submission(request_id, submission_fingerprint, record.owner_token) is None:
+            raise ResourceNotFoundError('Submission receipt expired')
+        return False
+
+    async def get_submission(self, request_id: str, fingerprint: str, token: str | None) -> FutureRecord | None:
+        """A retained receipt can only replay the same payload for its owner."""
+        record = await self.get(request_id)
+        if record is None:
+            return None
+        if (record.owner_token or '') != (token or ''):
+            raise ResourceNotFoundError('Unknown future')
+        if not hmac.compare_digest(record.submission_fingerprint or '', fingerprint):
+            raise RequestRejectedError('Idempotency key was already used for a different submission')
+        return record
+
     async def store_status(
         self,
         request_id: str,
@@ -144,7 +182,7 @@ class FutureManager(BaseManager[FutureRecord]):
         replica_id: str | None = None,
         absolute_deadline: float | None = None,
         owner_token: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Create or update a future record with the latest status.
 
         Uses :meth:`StateBackend.update_atomic` so that a slow retry writing
@@ -166,7 +204,7 @@ class FutureManager(BaseManager[FutureRecord]):
         failure_data = failure.model_dump() if failure is not None else None
 
         now = _now_iso()
-        await self._backend.update_atomic(
+        return await self._backend.update_atomic(
             self._make_key(request_id),
             functools.partial(
                 FutureTransitions.update,
@@ -183,6 +221,7 @@ class FutureManager(BaseManager[FutureRecord]):
                 owner_token=owner_token,
                 now=now,
             ),
+            return_changed=True,
         )
 
     async def try_start(self, request_id: str) -> bool:
@@ -192,6 +231,18 @@ class FutureManager(BaseManager[FutureRecord]):
             functools.partial(FutureTransitions.start, now=_now_iso()),
             return_changed=True,
         )
+
+    async def fail_replica(self, replica_id: str, failure: FutureFailureRecord) -> None:
+        """Settle work after its replica is confirmed stopped, without contacting it."""
+        transform = functools.partial(
+            FutureTransitions.fail_replica, replica_id=replica_id, failure=failure.model_dump(), now=_now_iso())
+        for request_id, record in (await self.get_all()).items():
+            if record.replica_id == replica_id and record.status not in TERMINAL_STATUSES:
+                await self._backend.update_atomic(self._make_key(request_id), transform)
+
+    async def report_progress(self, request_id: str, progress: dict[str, Any]) -> None:
+        await self._backend.update_atomic(
+            self._make_key(request_id), functools.partial(FutureTransitions.report_progress, progress=progress))
 
     async def cancel_if_pending(self, request_id: str) -> str | None:
         """Cancel a task iff it has not started; return the resulting status.

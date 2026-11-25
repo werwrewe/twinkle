@@ -30,6 +30,7 @@ class SessionRecord(BaseModel):
     tags: list[str] = Field(default_factory=list)
     user_metadata: dict[str, Any] = Field(default_factory=dict)
     sdk_version: str | None = None
+    user_id: str | None = None
     created_at: str = Field(default_factory=_now_iso)
     last_heartbeat: float = Field(default_factory=time.time)
 
@@ -57,6 +58,7 @@ class SamplingSessionRecord(BaseModel):
     seq_id: Any = None
     base_model: str | None = None
     model_path: str | None = None
+    user_id: str | None = None
     created_at: str = Field(default_factory=_now_iso)
 
 
@@ -81,6 +83,8 @@ class FutureRecord(BaseModel):
     failure: FutureFailureRecord | None = None
     queue_state: str | None = None
     queue_state_reason: str | None = None
+    progress: dict[str, Any] | None = None
+    submission_fingerprint: str | None = None
     # Replica ownership and deadline are fixed when the record is created.
     replica_id: str | None = None
     absolute_deadline: float | None = None
