@@ -473,8 +473,8 @@ def _streaming_response(
             ):
                 chunk_data = json.loads(line)
                 if isinstance(chunk_data.get('error'), str):
-                    yield f"data: {json.dumps({'error': make_error(
-                        message=chunk_data['error'], error_type='server_error')})}\n\n"
+                    error = make_error(message=chunk_data['error'], error_type='server_error')
+                    yield f"data: {json.dumps({'error': error})}\n\n"
                     return
                 openai_chunk = chunk_translator(chunk_data.get('delta', ''), chunk_data.get('finish_reason'))
                 yield f'data: {json.dumps(openai_chunk)}\n\n'
